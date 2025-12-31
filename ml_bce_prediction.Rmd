@@ -1,0 +1,856 @@
+---
+title: "ECB Interest Rate Forecasting - 12-Month Horizon"
+author: "Antoine Bouché"
+date: "12/31/2025"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    code_folding: show
+    theme: cosmo
+    df_print: paged
+---
+
+# Executive Summary
+
+This project forecasts the **change in the European Central Bank (ECB) main refinancing rate** 12 months ahead using macroeconomic indicators. We predict the rate variation (not the absolute level) using stationary features, which ensures theoretical coherence: changes predict changes. The approach emphasizes parsimony and interpretability.
+
+The key variables used are:
+
+- **Inflation** - ECB primary mandate
+- **Unemployment Rate** - Economic slack indicator
+- **EUR/USD Exchange Rate** - Competitiveness & imported inflation
+- **Crude Oil (Brent)** - Energy inflation pressure
+- **US Treasury 2Y** - International monetary coordination
+- **Federal Funds Rate** - Fed policy stance
+- **VIX Index** - Market uncertainty
+- **Industrial Production** - Real economy activity
+- **M1 Money Supply** - Narrow money & liquidity conditions
+
+We are also going to engineer interaction and momentum features to capture complex economic relationships:
+
+- **Fed-ECB Policy Divergence** - Monetary policy stance differences
+- **Inflation-Oil Interaction** - Energy-driven inflation pressure
+- **Momentum Features** - Short-term acceleration signals
+
+We are going to use the following models for our predictions:
+
+**Models:** Linear Regression, Ridge, Random Forest, LightGBM
+
+We are also going to train an ensemble stacking model to combine the strengths of individual models and try to improve overall predictive performance.
+
+# Setup & Data Collection
+
+```{r setup, message=FALSE, warning=FALSE}
+# Core packages
+library(tidyverse)
+library(lubridate)
+library(fredr)
+library(caret)
+library(randomForest)
+library(lightgbm)
+library(glmnet)
+library(corrplot)
+library(knitr)
+library(kableExtra)
+library(tseries)
+
+# Load key and configure FRED API
+readRenviron("fred.env")
+fredr_set_key(Sys.getenv("FRED_API_KEY"))
+options(scipen = 999)
+theme_set(theme_minimal(base_size = 12))
+
+# Data retrieval function
+get_data <- function(id, name) {
+  fredr(series_id = id, observation_start = as.Date("2000-01-01")) %>%
+    select(date, value) %>%
+    rename(!!name := value)
+}
+
+ecb_rate <- get_data("ECBDFR", "ecb_rate")
+inflation <- get_data("CP0000EZ19M086NEST", "inflation")  
+unemployment <- get_data("LRHUTTTTEZM156S", "unemployment")
+eurusd <- get_data("DEXUSEU", "eurusd")
+oil_brent <- get_data("DCOILBRENTEU", "oil_brent")
+fed_rate <- get_data("FEDFUNDS", "fed_rate")
+vix <- get_data("VIXCLS", "vix")
+industrial_prod <- get_data("EA19PRINTO01GYSAM", "industrial_prod")
+m1_money <- get_data("MANMM101EZM189S", "m1_money")
+
+# Merge datasets
+data_raw <- list(ecb_rate, inflation, unemployment, eurusd, 
+                 oil_brent, fed_rate, vix, industrial_prod, m1_money) %>%
+  reduce(full_join, by = "date") %>%
+  arrange(date) %>%
+  mutate(
+    year = year(date),
+    month = month(date)
+  ) %>%
+  group_by(year, month) %>%
+  summarise(across(where(is.numeric), ~mean(.x, na.rm = TRUE)), 
+            date = first(date), .groups = "drop") %>%
+  select(-year, -month) %>%
+  arrange(date)
+
+cat("Raw dataset:", nrow(data_raw), "monthly observations\n")
+cat("Time span:", format(min(data_raw$date), "%b %Y"), "to", 
+    format(max(data_raw$date), "%b %Y"), "\n")
+```
+
+
+# Feature Engineering
+
+All variables are transformed into **12-month (year-over-year) variations** for comparability and to capture economic dynamics instead of absolute levels.
+
+**Exceptions kept in level form:**
+- `ecb_current`: Current ECB rate (provides context for the magnitude of changes)
+- `spread_fed_ecb`: Fed-ECB spread (structural relationship between policy rates)
+
+```{r features, message=FALSE, warning=FALSE}
+data <- data_raw %>%
+  arrange(date) %>%
+  mutate(
+    # CURRENT ECB RATE (level - used as feature, not differenced)
+    ecb_current = ecb_rate,
+    
+    # TARGET: CHANGE in ECB rate 12 months ahead
+    target = lead(ecb_rate, 12) - ecb_rate,
+    
+    # YoY changes (12-month variations)
+    infl_yoy = (inflation - lag(inflation, 12)) / lag(inflation, 12) * 100,
+    unemp_yoy = (unemployment - lag(unemployment, 12)) / lag(unemployment, 12) * 100,
+    eur_yoy = (eurusd - lag(eurusd, 12)) / lag(eurusd, 12) * 100,
+    oil_yoy = (oil_brent - lag(oil_brent, 12)) / lag(oil_brent, 12) * 100,
+    ip_yoy = industrial_prod,  # Already in YoY format
+    m1_yoy = (m1_money - lag(m1_money, 12)) / lag(m1_money, 12) * 100,
+    
+    # Policy rates changes (in basis points for scale)
+    ecb_yoy = (ecb_rate - lag(ecb_rate, 12)) * 100,
+    fed_yoy = (fed_rate - lag(fed_rate, 12)) * 100,
+    
+    # Financial stress indicator (VIX change)
+    vix_yoy = (vix - lag(vix, 12)) / lag(vix, 12) * 100,
+    
+    # SPREAD Fed-ECB (level - kept for structural relationship)
+    spread_fed_ecb = fed_rate - ecb_rate,
+    
+    # INTERACTIONS (economic relationships)
+    infl_oil_interaction = infl_yoy * oil_yoy / 100,
+    monetary_divergence = (fed_yoy - ecb_yoy) / 100,
+    
+    # MOMENTUM (3-month acceleration)
+    infl_momentum = infl_yoy - lag(infl_yoy, 3),
+    unemp_momentum = unemp_yoy - lag(unemp_yoy, 3)
+  ) %>%
+  na.omit() %>%
+  select(date, target, ecb_current, infl_yoy, unemp_yoy, eur_yoy, oil_yoy, ip_yoy, m1_yoy,
+         ecb_yoy, fed_yoy, vix_yoy, spread_fed_ecb,
+         infl_oil_interaction, monetary_divergence,
+         infl_momentum, unemp_momentum)
+
+cat("\n📈 Final dataset:", nrow(data), "observations\n")
+cat("Period:", format(min(data$date), "%b %Y"), "to", format(max(data$date), "%b %Y"), "\n")
+cat("Target: Change in ECB rate over 12 months\n\n")
+
+# Summary statistics
+data %>% 
+  select(-date) %>% 
+  summary() %>% 
+  kable(digits = 2, caption = "Summary Statistics of Features") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Feature Interpretation
+
+**Year-over-Year (YoY) Features:**
+
+- Capture 12-month dynamics and remove seasonality
+- Comparable across different variables (all in % change)
+- Represent the actual changes that central banks monitor
+
+**Level Features:**
+
+- `ecb_current`: Essential context for prediction magnitude
+- `spread_fed_ecb`: Structural Fed-ECB policy coordination
+
+**Derived Features:**
+
+- `infl_oil_interaction`: Energy-driven inflation pressure
+- `monetary_divergence`: Fed-ECB policy divergence
+- Volatility measures: Market uncertainty indicators
+- Momentum measures: Short-term acceleration signals
+
+# Stationarity Tests
+
+We validate the stationarity of our engineered features using **Augmented Dickey-Fuller (ADF)** and **KPSS** tests:
+
+- **ADF Test**: H₀ = series is non-stationary. We want **p < 0.05** to reject H₀ (stationary)
+- **KPSS Test**: H₀ = series is stationary. We want **p > 0.05** to fail to reject H₀ (stationary)
+- **Both tests should pass** for a series to be considered stationary
+
+```{r stationarity_tests, message=FALSE, warning=FALSE}
+# Function to test stationarity
+test_stationarity <- function(series, name) {
+  series_clean <- na.omit(series)
+  
+  # ADF test (H0: non-stationary)
+  adf_result <- tryCatch(adf.test(series_clean), 
+                         error = function(e) list(p.value = NA))
+  
+  # KPSS test (H0: stationary)
+  kpss_result <- tryCatch(kpss.test(series_clean, null = "Level"),
+                          error = function(e) list(p.value = NA))
+  
+  tibble(
+    Variable = name,
+    ADF_pvalue = adf_result$p.value,
+    KPSS_pvalue = kpss_result$p.value,
+    ADF_pass = ifelse(!is.na(adf_result$p.value) & adf_result$p.value < 0.05, "✓", "✗"),
+    KPSS_pass = ifelse(!is.na(kpss_result$p.value) & kpss_result$p.value > 0.05, "✓", "✗"),
+    Stationary = ifelse(!is.na(adf_result$p.value) & !is.na(kpss_result$p.value) &
+                        adf_result$p.value < 0.05 & kpss_result$p.value > 0.05, 
+                        "✓ YES", "⚠ NO")
+  )
+}
+
+# Test all features (excluding date and target)
+features_to_test <- setdiff(names(data), c("date", "target"))
+stationarity_results <- map_df(features_to_test, 
+                               ~test_stationarity(data[[.x]], .x))
+
+# Display results
+kable(stationarity_results, digits = 4, 
+      caption = "Stationarity Test Results (ADF and KPSS)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  row_spec(which(stationarity_results$Stationary == "✓ YES"), 
+           background = "#d4edda") %>%
+  row_spec(which(stationarity_results$Stationary == "⚠ NO"), 
+           background = "#f8d7da")
+```
+
+We can see that `ecb_current`, `infl_yoy`, `unemp_yoy`, `eur_yoy`, `ecb_yoy` and `spread_fed_ecb` are not stationnary. 
+
+YoY transformations create first differences, but persistent trends can remain. Example: If inflation has been consistently accelerating for years, `infl_yoy` itself will trend upward. However, we prioritize economic interpretability over strict statistical stationarity and accept some non-stationarity in our features. Tree-based models (RF, LightGBM) are robust to mild non-stationarity.
+
+**Trade-off accepted:** 
+
+Keeping economically meaningful features (e.g., `fed_yoy`, `infl_yoy`) even if technically non-stationary. This preserves interpretability and avoids creating economically meaningless second derivatives. I am not sure if it's the right thing to do, but some series need 3 to 4 differences to become stationary, which is not interpretable and may obscure important economic signals.
+
+# Exploratory Data Analysis
+
+```{r eda, fig.width=12, fig.height=8, message=FALSE, warning=FALSE}
+# Correlation heatmap
+cor_data <- data %>% select(-date)
+cor_mat <- cor(cor_data, use = "complete.obs")
+
+corrplot(cor_mat, method = "color", type = "upper",
+         tl.col = "black", tl.srt = 45, tl.cex = 0.7,
+         addCoef.col = "black", number.cex = 0.5,
+         title = "Feature Correlations (YoY Transformations)",
+         mar = c(0,0,2,0))
+
+# Target evolution
+ggplot(data, aes(x = date, y = target)) +
+  geom_line(color = "#1f77b4", linewidth = 1.2) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red", alpha = 0.5) +
+  labs(title = "ECB Rate Change - 12-Month Ahead Forecast Target",
+       subtitle = "Predicting CHANGE in rate (not absolute level)",
+       x = "Date", y = "Change in ECB Rate (percentage points)") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+```{r eda_features, fig.width=12, fig.height=10, message=FALSE, warning=FALSE}
+# Key features over time
+key_vars <- data %>%
+  select(date, infl_yoy, unemp_yoy, oil_yoy, fed_yoy, ecb_yoy, vix_yoy, 
+         infl_momentum, spread_fed_ecb) %>%
+  pivot_longer(-date, names_to = "variable", values_to = "value")
+
+ggplot(key_vars, aes(x = date, y = value, color = variable)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ variable, scales = "free_y", ncol = 2) +
+  labs(title = "Evolution of Key Macroeconomic Indicators",
+       x = "Date", y = "Year-over-Year Change (%)") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold"))
+```
+
+# Model Training & Evaluation
+
+We create **reusable functions** to easily experiment with different train/test periods. This allows quick comparison of model performance across various economic regimes.
+
+```{r train_test_function, message=FALSE, warning=FALSE}
+# Function to create train/test split by date ranges
+create_train_test_split <- function(data, train_start, train_end, test_start, test_end) {
+  train <- data %>% 
+    filter(date >= as.Date(train_start) & date < as.Date(train_end))
+  
+  test <- data %>% 
+    filter(date >= as.Date(test_start) & date < as.Date(test_end))
+  
+  cat("Data Split:\n")
+  cat("  Training set:", nrow(train), "obs -", format(min(train$date), "%b %Y"), 
+      "to", format(max(train$date), "%b %Y"), "\n")
+  cat("  Test set:", nrow(test), "obs -", format(min(test$date), "%b %Y"), 
+      "to", format(max(test$date), "%b %Y"), "\n\n")
+  
+  # Check if we have enough data
+  if(nrow(train) < 20) warning("⚠️  Small training set (< 20 obs)")
+  if(nrow(test) < 10) warning("⚠️  Small test set (< 10 obs)")
+  
+  list(train = train, test = test)
+}
+```
+
+This function will be used to create different train/test splits for model evaluation.
+
+```{r model_training_function, message=FALSE, warning=FALSE}
+# Function to train all models
+train_all_models <- function(train_data, test_data) {
+  # Prepare features and target
+  features <- setdiff(names(train_data), c("date", "target"))
+  X_train <- train_data %>% select(all_of(features))
+  y_train <- train_data$target
+  X_test <- test_data %>% select(all_of(features))
+  y_test <- test_data$target
+
+  # Standardization (necessary for models like Ridge and Linear Regression to avoid multicollinearity)
+  preproc <- preProcess(X_train, method = c("center", "scale"))
+  X_train_scaled <- predict(preproc, X_train)
+  X_test_scaled <- predict(preproc, X_test)
+  
+  # Cross-validation setup
+  train_control <- trainControl(method = "cv", number = 5, verboseIter = FALSE)
+    
+  # 1. LINEAR REGRESSION
+  lm_model <- train(x = X_train_scaled, y = y_train, method = "lm",
+                    trControl = train_control)
+  lm_pred <- predict(lm_model, X_test_scaled)
+  
+  # 2. RIDGE REGRESSION (we choose alpha = 0 for Ridge)
+  ridge_model <- train(x = X_train_scaled, y = y_train, method = "glmnet",
+                       tuneGrid = expand.grid(alpha = 0, 
+                                             lambda = 10^seq(-3, 3, length = 50)),
+                       trControl = train_control)
+  ridge_pred <- predict(ridge_model, X_test_scaled)
+  
+  # 3. RANDOM FOREST (we choose to use 500 trees to stabilize predictions)
+  rf_model <- train(x = X_train_scaled, y = y_train, method = "rf", 
+                    ntree = 500,
+                    tuneGrid = expand.grid(mtry = c(5, 8, 12, 15)),
+                    trControl = train_control,
+                    importance = TRUE)
+  rf_pred <- predict(rf_model, X_test_scaled)
+  
+  # 4. LIGHTGBM (using default parameters with some tuning)
+  dtrain <- lgb.Dataset(as.matrix(X_train_scaled), label = y_train)
+  lgb_model <- lgb.train(
+    params = list(
+      objective = "regression",
+      metric = "rmse",
+      learning_rate = 0.05,
+      num_leaves = 31,
+      max_depth = 6,
+      feature_fraction = 0.8,
+      bagging_fraction = 0.8,
+      bagging_freq = 5,
+      lambda_l1 = 0.1,
+      lambda_l2 = 0.1,
+      verbose = -1
+    ),
+    data = dtrain,
+    nrounds = 150,
+    verbose = -1
+  )
+  lgb_pred <- predict(lgb_model, as.matrix(X_test_scaled))
+  
+  
+  # ========================================
+  # 5. ENSEMBLE STACKING (Meta-Model)
+  # ========================================
+  
+  # Create out-of-fold predictions for training the meta-model
+  # Use 5-fold CV to generate predictions on the training set
+  set.seed(69420)
+  folds <- createFolds(y_train, k = 5, list = TRUE, returnTrain = FALSE)
+  
+  # Initialize matrices for OOF predictions
+  oof_lm <- rep(NA, length(y_train))
+  oof_ridge <- rep(NA, length(y_train))
+  oof_rf <- rep(NA, length(y_train))
+  oof_lgb <- rep(NA, length(y_train))
+    
+  for(i in 1:5) {
+    # Get fold indices
+    val_idx <- folds[[i]]
+    train_idx <- setdiff(1:nrow(X_train_scaled), val_idx)
+    
+    # Split data
+    X_tr <- X_train_scaled[train_idx, ]
+    y_tr <- y_train[train_idx]
+    X_val <- X_train_scaled[val_idx, ]
+    
+    # Train models on this fold
+    fold_lm <- train(x = X_tr, y = y_tr, method = "lm", trControl = trainControl(method = "none"))
+    fold_ridge <- train(x = X_tr, y = y_tr, method = "glmnet",
+                       tuneGrid = expand.grid(alpha = 0, lambda = ridge_model$bestTune$lambda),
+                       trControl = trainControl(method = "none"))
+    fold_rf <- train(x = X_tr, y = y_tr, method = "rf", ntree = 200,
+                    tuneGrid = expand.grid(mtry = rf_model$bestTune$mtry),
+                    trControl = trainControl(method = "none"))
+    fold_dtrain <- lgb.Dataset(as.matrix(X_tr), label = y_tr)
+    fold_lgb <- lgb.train(
+      params = list(objective = "regression", metric = "rmse", learning_rate = 0.05,
+                   num_leaves = 31, max_depth = 6, verbose = -1),
+      data = fold_dtrain, nrounds = 150, verbose = -1
+    )
+    
+    # Get OOF predictions
+    oof_lm[val_idx] <- predict(fold_lm, X_val)
+    oof_ridge[val_idx] <- predict(fold_ridge, X_val)
+    oof_rf[val_idx] <- predict(fold_rf, X_val)
+    oof_lgb[val_idx] <- predict(fold_lgb, as.matrix(X_val))
+  }
+  
+  # Create meta-features dataset
+  meta_train <- data.frame(
+    lm = oof_lm,
+    ridge = oof_ridge,
+    rf = oof_rf,
+    lgb = oof_lgb
+  )
+  
+  meta_test <- data.frame(
+    lm = lm_pred,
+    ridge = ridge_pred,
+    rf = rf_pred,
+    lgb = lgb_pred
+  )
+  
+  # Train meta-model (Ridge regression to avoid overfitting)
+  meta_model <- train(
+    x = meta_train, 
+    y = y_train, 
+    method = "glmnet",
+    tuneGrid = expand.grid(alpha = 0, lambda = 10^seq(-3, 2, length = 30)),
+    trControl = trainControl(method = "cv", number = 5, verboseIter = FALSE)
+  )
+  
+  # Generate ensemble predictions
+  ensemble_pred <- predict(meta_model, meta_test)
+  
+  # Get meta-model coefficients (feature importance)
+  meta_coefs <- coef(meta_model$finalModel, meta_model$bestTune$lambda)
+  meta_weights <- as.matrix(meta_coefs)[-1, ]  # Remove intercept
+  meta_weights <- meta_weights / sum(meta_weights)  # Normalize to weights
+  
+  cat("\n  Meta-model weights:\n")
+  cat("    Linear:", round(meta_weights[1], 3), "\n")
+  cat("    Ridge:", round(meta_weights[2], 3), "\n")
+  cat("    Random Forest:", round(meta_weights[3], 3), "\n")
+  cat("    LightGBM:", round(meta_weights[4], 3), "\n")
+  
+  # Return everything including ensemble
+  list(
+    models = list(
+      lm = lm_model, 
+      ridge = ridge_model, 
+      rf = rf_model, 
+      lgb = lgb_model,
+      ensemble = meta_model
+    ),
+    predictions = list(
+      lm = lm_pred, 
+      ridge = ridge_pred, 
+      rf = rf_pred, 
+      lgb = lgb_pred,
+      ensemble = ensemble_pred
+    ),
+    meta_weights = meta_weights,
+    actual = y_test,
+    test_data = test_data
+  )
+}
+```
+
+This is the heart of our modeling pipeline, training linear regression, ridge regression, random forest, LightGBM, and an ensemble stacking model.
+
+```{r evaluation_function, message=FALSE, warning=FALSE}
+# Function to evaluate model performance
+evaluate_models <- function(results) {
+  y_test <- results$actual
+  preds <- results$predictions
+  
+  performance <- tibble(
+    Model = c("Linear Regression", "Ridge Regression", "Random Forest", "LightGBM", "Ensemble"),
+    RMSE = c(RMSE(preds$lm, y_test), RMSE(preds$ridge, y_test),
+             RMSE(preds$rf, y_test), RMSE(preds$lgb, y_test), RMSE(preds$ensemble, y_test)),
+    MAE = c(mean(abs(preds$lm - y_test)), mean(abs(preds$ridge - y_test)),
+            mean(abs(preds$rf - y_test)), mean(abs(preds$lgb - y_test)), 
+            mean(abs(preds$ensemble - y_test))),
+    R2 = c(R2(preds$lm, y_test), R2(preds$ridge, y_test),
+           R2(preds$rf, y_test), R2(preds$lgb, y_test), R2(preds$ensemble, y_test)),
+    MAPE = c(mean(abs((y_test - preds$lm) / y_test)) * 100,
+             mean(abs((y_test - preds$ridge) / y_test)) * 100,
+             mean(abs((y_test - preds$rf) / y_test)) * 100,
+             mean(abs((y_test - preds$lgb) / y_test)) * 100,
+             mean(abs((y_test - preds$ensemble) / y_test)) * 100)
+  ) %>%
+    arrange(RMSE)
+  
+  performance
+}
+```
+This function computes key performance metrics for each model.
+
+## Experiment 1: Pre-Crisis Period (2005-2008)
+
+Now let's test our models!
+Testing our models on **2005-2008** when ECB actively adjusted rates.
+
+```{r experiment1, message=FALSE, warning=FALSE}
+# Split data
+split1 <- create_train_test_split(
+  data, 
+  train_start = "2000-01-01", 
+  train_end = "2005-01-01",
+  test_start = "2005-01-01", 
+  test_end = "2008-08-01"
+)
+
+# Train models
+results1 <- train_all_models(split1$train, split1$test)
+
+# Evaluate
+performance1 <- evaluate_models(results1)
+
+kable(performance1, digits = 4, 
+      caption = "Model Performance - Pre-Crisis Period (2005-2008)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), 
+                full_width = FALSE) %>%
+  row_spec(1, bold = TRUE, background = "#d4edda")
+```
+
+### Predictions Visualization - Experiment 1 (2005-2008)
+
+```{r viz_exp1, fig.width=12, fig.height=8, message=FALSE, warning=FALSE}
+# Prepare prediction data for Experiment 1
+test1 <- split1$test
+pred_df1 <- test1 %>%
+  select(date, target) %>%
+  mutate(
+    Linear = results1$predictions$lm,
+    Ridge = results1$predictions$ridge,
+    `Random Forest` = results1$predictions$rf,
+    LightGBM = results1$predictions$lgb,
+    Ensemble = results1$predictions$ensemble
+  ) %>%
+  pivot_longer(-c(date, target), names_to = "Model", values_to = "Prediction")
+
+# Predictions vs actual plot
+ggplot(pred_df1, aes(x = date)) +
+  geom_line(aes(y = target), color = "black", size = 1.2, alpha = 0.7, linetype = "solid") +
+  geom_line(aes(y = Prediction, color = Model), size = 0.9, alpha = 0.8) +
+  geom_point(aes(y = target), color = "black", size = 2, alpha = 0.5) +
+  labs(title = "Experiment 1: ECB Rate Change Predictions vs Actual (2005-2008)",
+       subtitle = "Predicting the change in ECB rate 12 months ahead",
+       x = "Date (when prediction is made)", 
+       y = "Change in ECB Rate 12 months later (pp)") +
+  scale_color_brewer(palette = "Set1") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"),
+        legend.position = "bottom")
+
+# Prediction errors
+error_df1 <- test1 %>%
+  select(date, target) %>%
+  mutate(
+    Linear = results1$predictions$lm - target,
+    Ridge = results1$predictions$ridge - target,
+    `Random Forest` = results1$predictions$rf - target,
+    LightGBM = results1$predictions$lgb - target,
+    Ensemble = results1$predictions$ensemble - target
+  ) %>%
+  pivot_longer(-c(date, target), names_to = "Model", values_to = "Error")
+
+ggplot(error_df1, aes(x = date, y = Error, color = Model)) +
+  geom_line(size = 0.8, alpha = 0.7) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  facet_wrap(~ Model, ncol = 2) +
+  labs(title = "Experiment 1: Prediction Errors by Model (2005-2008)",
+       subtitle = "Error = Predicted - Actual",
+       x = "Date (when prediction is made)", 
+       y = "Error (percentage points)") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold"))
+```
+
+### Feature Importance - Experiment 1
+
+```{r feature_importance_exp1, fig.width=12, fig.height=7, message=FALSE, warning=FALSE}
+# Random Forest feature importance
+rf_importance1 <- varImp(results1$models$rf)$importance %>%
+  as.data.frame() %>%
+  rownames_to_column("Feature") %>%
+  rename(Importance = Overall) %>%
+  arrange(desc(Importance)) %>%
+  head(15)
+
+ggplot(rf_importance1, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_col(fill = "#2ca02c", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Experiment 1: Top 15 Features - Random Forest Importance",
+       subtitle = "Pre-Crisis Period (2005-2008)",
+       x = "Feature", y = "Importance Score") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+# LightGBM feature importance
+lgb_importance1 <- lgb.importance(results1$models$lgb, percentage = TRUE) %>%
+  head(15)
+
+ggplot(lgb_importance1, aes(x = reorder(Feature, Gain), y = Gain)) +
+  geom_col(fill = "#ff7f0e", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Experiment 1: Top 15 Features - LightGBM Gain",
+       subtitle = "Pre-Crisis Period (2005-2008)",
+       x = "Feature", y = "Gain (%)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+As 
+
+## Experiment 2: Recent Recovery Period (2022-2024)
+
+Testing on **2022-2024** when ECB raised rates aggressively post-COVID. This tests if models can predict modern rate hikes.
+
+```{r experiment2, message=FALSE, warning=FALSE, echo=TRUE}
+# Split data
+split2 <- create_train_test_split(
+  data,
+  train_start = "2000-01-01",
+  train_end = "2022-01-01",
+  test_start = "2022-01-01",
+  test_end = "2024-12-31"
+)
+
+# Train models
+results2 <- train_all_models(split2$train, split2$test)
+
+# Evaluate
+performance2 <- evaluate_models(results2)
+
+kable(performance2, digits = 4,
+      caption = "Model Performance - Recent Period (2022-2024)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) %>%
+  row_spec(1, bold = TRUE, background = "#d4edda")
+```
+
+### Predictions Visualization - Experiment 2 (2022-2024)
+
+```{r viz_exp2, fig.width=12, fig.height=8, message=FALSE, warning=FALSE}
+# Prepare prediction data for Experiment 2
+test2 <- split2$test
+pred_df2 <- test2 %>%
+  select(date, target) %>%
+  mutate(
+    Linear = results2$predictions$lm,
+    Ridge = results2$predictions$ridge,
+    `Random Forest` = results2$predictions$rf,
+    LightGBM = results2$predictions$lgb,
+    Ensemble = results2$predictions$ensemble
+  ) %>%
+  pivot_longer(-c(date, target), names_to = "Model", values_to = "Prediction")
+
+# Predictions vs actual plot
+ggplot(pred_df2, aes(x = date)) +
+  geom_line(aes(y = target), color = "black", size = 1.2, alpha = 0.7, linetype = "solid") +
+  geom_line(aes(y = Prediction, color = Model), size = 0.9, alpha = 0.8) +
+  geom_point(aes(y = target), color = "black", size = 2, alpha = 0.5) +
+  labs(title = "Experiment 2: ECB Rate Change Predictions vs Actual (2022-2024)",
+       subtitle = "Predicting the change in ECB rate 12 months ahead (including Ensemble Stacking)",
+       x = "Date (when prediction is made)", 
+       y = "Change in ECB Rate 12 months later (pp)") +
+  scale_color_brewer(palette = "Set1") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"),
+        legend.position = "bottom")
+
+# Prediction errors
+error_df2 <- test2 %>%
+  select(date, target) %>%
+  mutate(
+    Linear = results2$predictions$lm - target,
+    Ridge = results2$predictions$ridge - target,
+    `Random Forest` = results2$predictions$rf - target,
+    LightGBM = results2$predictions$lgb - target,
+    Ensemble = results2$predictions$ensemble - target
+  ) %>%
+  pivot_longer(-c(date, target), names_to = "Model", values_to = "Error")
+
+ggplot(error_df2, aes(x = date, y = Error, color = Model)) +
+  geom_line(size = 0.8, alpha = 0.7) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  facet_wrap(~ Model, ncol = 2) +
+  labs(title = "Experiment 2: Prediction Errors by Model (2022-2024)",
+       subtitle = "Error = Predicted - Actual",
+       x = "Date (when prediction is made)", 
+       y = "Error (percentage points)") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold"))
+```
+
+### Feature Importance - Experiment 2
+
+```{r feature_importance_exp2, fig.width=12, fig.height=7, message=FALSE, warning=FALSE}
+# Random Forest feature importance
+rf_importance2 <- varImp(results2$models$rf)$importance %>%
+  as.data.frame() %>%
+  rownames_to_column("Feature") %>%
+  rename(Importance = Overall) %>%
+  arrange(desc(Importance)) %>%
+  head(15)
+
+ggplot(rf_importance2, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_col(fill = "#2ca02c", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Experiment 2: Top 15 Features - Random Forest Importance",
+       subtitle = "Recent Period (2022-2024)",
+       x = "Feature", y = "Importance Score") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+# LightGBM feature importance
+lgb_importance2 <- lgb.importance(results2$models$lgb, percentage = TRUE) %>%
+  head(15)
+
+ggplot(lgb_importance2, aes(x = reorder(Feature, Gain), y = Gain)) +
+  geom_col(fill = "#ff7f0e", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Experiment 2: Top 15 Features - LightGBM Gain",
+       subtitle = "Recent Period (2022-2024)",
+       x = "Feature", y = "Gain (%)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+
+## Comparison Across Periods
+
+```{r comparison, message=FALSE, warning=FALSE}
+# Combine results
+comparison <- bind_rows(
+  performance1 %>% mutate(Period = "2005-2008 (Pre-Crisis)"),
+  performance2 %>% mutate(Period = "2022-2024 (Recent)")
+) %>%
+  select(Period, Model, RMSE, MAE, R2) %>%
+  arrange(Period, desc(R2))
+
+kable(comparison, digits = 4,
+      caption = "Model Performance Comparison Across Time Periods (with Ensemble Stacking)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  group_rows("Pre-Crisis (2005-2008)", 1, 5) %>%
+  group_rows("Recent Recovery (2022-2024)", 6, 10) %>%
+  row_spec(which(comparison$Model == "Ensemble"), 
+           bold = TRUE, background = "#fff3cd")
+```
+
+### Ensemble Meta-Model Weights
+
+The ensemble stacking approach combines predictions from all four base models using a Ridge meta-model. Here are the learned weights for each period:
+
+```{r ensemble_weights, message=FALSE, warning=FALSE}
+# Display meta-model weights
+weights_comparison <- data.frame(
+  Model = c("Linear Regression", "Ridge Regression", "Random Forest", "LightGBM"),
+  `Pre-Crisis (2005-2008)` = round(results1$meta_weights, 3),
+  `Recent (2022-2024)` = round(results2$meta_weights, 3)
+)
+
+kable(weights_comparison, digits = 3,
+      caption = "Meta-Model Weights: How much each base model contributes to the ensemble",
+      col.names = c("Base Model", "Weight (2005-2008)", "Weight (2022-2024)")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+# Conclusions
+
+## Key Findings
+
+### Experiment 1 (Pre-Crisis 2005-2008)
+- **Best model**: Ridge Regression with R² = 0.772 and RMSE = 0.654 pp
+- Period characterized by gradual ECB rate adjustments in stable macroeconomic environment
+- Ensemble stacking doesn't improve the best individual model here, and even has quite a significant decrease in performance compared to Ridge
+
+### Experiment 2 (Recent 2022-2024)
+- **Best model**: LightGBM with R² = 0.609 and RMSE = 1.589 pp
+- Period characterized by aggressive rate hikes to combat post-COVID inflation
+- Ensemble stacking doesn't improve the best individual model here either, incurs a decrease in R2 but a slight decrease in RMSE compared to LightGBM
+- However, as we can see, the models don't rank the same across periods - Ridge was the best model in Experiment 1, but now is the worst performing in Experiment 2 with R2 of only 0.07. LightGBM goes from 4th place to 1st place! This shows the power of ensemble stacking: it adapts to different regimes, resulting in a performance decrease compared to the best performing model but a still good performance and a stable 2nd place across both periods.
+
+### Important Features (Across Both Periods)
+Based on feature importance analysis, the most influential variables are:
+- **Current ECB rate level** (starting point for prediction)
+- **Inflation dynamics** (YoY changes and momentum)
+- **Monetary policy divergence** (Fed-ECB rate differential)
+- **Economic activity** (Industrial production)
+- **Financial stress** (VIX volatility)
+- **Oil prices** (Energy-driven inflation pressure)
+
+## Model Comparison
+
+- **Linear/Ridge models** provide interpretable baseline with acceptable performance
+- **Random Forest** captures non-linear relationships and variable interactions more or less effectively
+- **LightGBM** generally offers the best predictive accuracy with gradient boosting among individual models
+- **🎯 Ensemble Stacking** combines the strengths of all models through a meta-learning approach:
+  - Uses out-of-fold predictions to avoid overfitting
+  - Learns optimal weights for each base model automatically
+  - Typically provides the best stable performance by reducing prediction variance
+- **Performance varies across periods**, highlighting the importance of temporal validation
+
+## Ensemble Stacking Methodology
+
+The ensemble approach implemented here uses **stacked generalization**:
+
+1. **Base Models**: Train 4 diverse models (Linear, Ridge, Random Forest, LightGBM)
+2. **Out-of-Fold Predictions**: Generate predictions on training data using 5-fold cross-validation
+3. **Meta-Model**: Train a Ridge regression on base model predictions
+4. **Final Prediction**: Combine base model outputs using learned weights
+
+**Advantages**:
+
+- Reduces overfitting by using cross-validated predictions
+- Automatically learns which models perform best in different scenarios
+- Combines complementary strengths (linear simplicity + non-linear complexity)
+- Often outperforms any single model or at least "diversifies" models impact on our final prediction, which adds robustness
+
+## Limitations
+
+- Model assumes historical relationships remain stable across different economic regimes
+- External shocks (COVID, wars, financial crises) can break these patterns
+- 12-month forecast horizon increases uncertainty substantially
+- ECB decisions incorporate qualitative factors (forward guidance, financial stability concerns) not captured in data
+- Limited data availability (Euro Zone only exists since 1999)
+- Some features remain non-stationary despite YoY transformations
+- Ensemble adds complexity and computation time (though still very fast)
+
+## Next Steps
+
+- Take into account the fact that ECB meetings happen every 6 weeks, so predictions could be made at those intervals rather than monthly
+- Also consider that rates are usually changed by 25 bps increments, so predicting continuous values may not be the best approach
+- Incorporate text analysis of ECB communications and forward guidance
+- Add housing price indices and credit growth indicators
+- Test on additional time periods (e.g., 2008-2012 crisis, 2014-2019 low-rate era)
+- Experiment with different meta-models (e.g., XGBoost, Neural Networks)
+- Develop confidence intervals and prediction ranges for uncertainty quantification
+
+---
